@@ -9,9 +9,18 @@ import com.tranquilo.alarm.data.AlarmSettings
 import com.tranquilo.alarm.data.Journal
 import com.tranquilo.alarm.data.JournalEvent
 import com.tranquilo.alarm.data.SettingsStore
+import com.tranquilo.alarm.data.SleepNorm
 import java.time.Instant
 import java.time.LocalTime
 import java.time.ZoneId
+
+/** Утро, на которое стоит будильник: крайний срок и длина окна. */
+data class Plan(val deadlineMs: Long, val windowMinutes: Int, val oneOff: Boolean) {
+    val windowStartMs: Long get() = deadlineMs - windowMinutes * 60_000L
+
+    /** Когда включается датчик, чтобы успеть измерить фон ночи. */
+    val monitorStartMs: Long get() = windowStartMs - AlarmSettings.BASELINE_MINUTES * 60_000L
+}
 
 object AlarmScheduler {
 
@@ -21,6 +30,9 @@ object AlarmScheduler {
     private const val RC_MONITOR = 1001
     private const val RC_RING = 1002
 
+    /** Обычный будильник позже разового меньше чем на 12 часов — то же утро, пропускаем. */
+    private const val SAME_MORNING_MS = 12 * 60 * 60_000L
+
     /** Ставит два будильника: включение датчика и запасной звонок в конце окна. */
     fun schedule(context: Context, settings: AlarmSettings) {
         val journal = Journal(context)
@@ -28,7 +40,8 @@ object AlarmScheduler {
         journal.checkProblems()
 
         cancelAll(context)
-        if (!settings.enabled) {
+        val plan = nextPlan(context, settings)
+        if (plan == null) {
             // Выключили посреди утра — помечаем, чтобы журнал не записал это в сбои.
             val expected = journal.expectedDeadline()
             if (expected > 0 && journal.mornings().any { it.deadlineMs == expected }) {
@@ -39,22 +52,46 @@ object AlarmScheduler {
         }
 
         val now = System.currentTimeMillis()
-        var endMs = nextOccurrence(settings.windowEnd, now)
-
-        // На этот срок будильник уже прозвонил (например, разбудил по движению в 08:10
-        // при сроке 08:30) — не запускаем мониторинг повторно, ставим на следующие сутки.
-        if (endMs == SettingsStore(context).loadHandledDeadline()) {
-            endMs = nextOccurrence(settings.windowEnd, endMs)
-        }
-
-        val monitorMs = endMs - (settings.windowMinutes + AlarmSettings.BASELINE_MINUTES) * 60_000L
-
         // Если мы уже внутри периода мониторинга — стартуем прямо сейчас.
-        val startAt = if (monitorMs <= now) now + 1_000L else monitorMs
+        val startAt = if (plan.monitorStartMs <= now) now + 1_000L else plan.monitorStartMs
 
         setExact(context, startAt, pendingIntent(context, ACTION_START_MONITOR, RC_MONITOR))
-        setExact(context, endMs, pendingIntent(context, ACTION_RING, RC_RING))
-        journal.setExpected(endMs, settings.windowMinutes)
+        setExact(context, plan.deadlineMs, pendingIntent(context, ACTION_RING, RC_RING))
+        journal.setExpected(plan.deadlineMs, plan.windowMinutes)
+    }
+
+    /**
+     * Ближайшее утро, на которое должен прозвонить будильник; null — будильник выключен
+     * и разового нет. Разовый («По норме сна») важнее обычного и заменяет его на одно утро.
+     */
+    fun nextPlan(
+        context: Context,
+        settings: AlarmSettings,
+        now: Long = System.currentTimeMillis()
+    ): Plan? {
+        val store = SettingsStore(context)
+        val handled = store.loadHandledDeadline()
+
+        val oneOff = store.loadOneOff()
+        if (oneOff > 0) {
+            if (oneOff > now && oneOff != handled) {
+                return Plan(oneOff, SleepNorm.WINDOW_MINUTES, oneOff = true)
+            }
+            // Разовое утро прошло — дальше обычное расписание.
+            store.finishOneOff(oneOff)
+        }
+        if (!settings.enabled) return null
+
+        var endMs = nextOccurrence(settings.windowEnd, now)
+
+        // На этот срок уже прозвонили (например, разбудил по движению в 08:10 при сроке 08:30)
+        // или это утро уже разбудил разовый будильник — переносим на следующие сутки.
+        val finishedOneOff = store.loadFinishedOneOff()
+        val sameMorningAsOneOff = finishedOneOff > 0 && endMs - finishedOneOff in 0 until SAME_MORNING_MS
+        if (endMs == handled || sameMorningAsOneOff) {
+            endMs = nextOccurrence(settings.windowEnd, endMs)
+        }
+        return Plan(endMs, settings.windowMinutes, oneOff = false)
     }
 
     fun cancelBackupRing(context: Context) {

@@ -21,6 +21,7 @@ import com.tranquilo.alarm.R
 import com.tranquilo.alarm.RingActivity
 import com.tranquilo.alarm.alarm.AlarmPlayer
 import com.tranquilo.alarm.alarm.AlarmScheduler
+import com.tranquilo.alarm.alarm.Plan
 import com.tranquilo.alarm.core.MovementAnalyzer
 import com.tranquilo.alarm.data.AlarmSettings
 import com.tranquilo.alarm.data.Epoch
@@ -28,8 +29,8 @@ import com.tranquilo.alarm.data.Journal
 import com.tranquilo.alarm.data.JournalEvent
 import com.tranquilo.alarm.data.NightReport
 import com.tranquilo.alarm.data.SettingsStore
-import java.time.LocalTime
-import java.time.ZonedDateTime
+import java.time.Instant
+import java.time.ZoneId
 import kotlin.math.max
 
 class SleepMonitorService : Service(), SensorEventListener {
@@ -46,6 +47,8 @@ class SleepMonitorService : Service(), SensorEventListener {
 
     private var windowStartMs = 0L
     private var windowEndMs = 0L
+    /** Длина окна этого утра: обычная из настроек или 30 минут «По норме сна». */
+    private var windowMinutes = 0
     private var baselineFinished = false
     private var peak = 0.0
     private var ringing = false
@@ -80,12 +83,31 @@ class SleepMonitorService : Service(), SensorEventListener {
             else -> {
                 // Уже звоним — не подменяем уведомление звонка уведомлением мониторинга.
                 if (ringing) return START_STICKY
-                goForeground(monitorNotification())
-                startMonitoring()
+                settings = store.load()
+                val plan = AlarmScheduler.nextPlan(this, settings)
+                // Сначала уведомление: сервис, запущенный будильником системы, обязан его показать.
+                goForeground(monitorNotification(plan))
+                when {
+                    // Будильник выключили, или сервис перезапустился раньше времени — ждём своего часа.
+                    plan == null || System.currentTimeMillis() < plan.monitorStartMs - EARLY_START_MS -> {
+                        stopEverything()
+                        return START_NOT_STICKY
+                    }
+                    // Уже следим за этим утром.
+                    analyzer != null && plan.deadlineMs == windowEndMs -> Unit
+                    // Утро поменялось (другое время, «По норме сна») — начинаем заново.
+                    else -> {
+                        resetMonitoring()
+                        startMonitoring(plan)
+                    }
+                }
             }
         }
         return START_STICKY
     }
+
+    /** Длина окна для журнала: этого мониторинга или ожидаемого утра. */
+    private fun minutes(): Int = windowMinutes.takeIf { it > 0 } ?: journal.expectedWindow()
 
     /** К какому утру относятся события: срок этого мониторинга или ожидаемый срок из журнала. */
     private fun deadlineKey(): Long =
@@ -97,18 +119,17 @@ class SleepMonitorService : Service(), SensorEventListener {
     private fun logDismiss(source: String?) {
         val event = if (source == SOURCE_NOTIFICATION) JournalEvent.DISMISSED_NOTIFICATION
         else JournalEvent.DISMISSED_SCREEN
-        journal.log(deadlineKey(), settings.windowMinutes, event)
+        journal.log(deadlineKey(), minutes(), event)
     }
 
     // --- мониторинг ---------------------------------------------------------
 
-    private fun startMonitoring() {
-        if (analyzer != null) return
-
-        windowEndMs = nextOccurrence(settings.windowEnd)
-        windowStartMs = windowEndMs - settings.windowMinutes * 60_000L
+    private fun startMonitoring(plan: Plan) {
+        windowEndMs = plan.deadlineMs
+        windowStartMs = plan.windowStartMs
+        windowMinutes = plan.windowMinutes
         analyzer = MovementAnalyzer(settings.sensitivity)
-        journal.log(windowEndMs, settings.windowMinutes, JournalEvent.MONITOR_STARTED)
+        journal.log(windowEndMs, windowMinutes, JournalEvent.MONITOR_STARTED)
 
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         val timeout = max(60_000L, windowEndMs - System.currentTimeMillis() + 120_000L)
@@ -133,6 +154,16 @@ class SleepMonitorService : Service(), SensorEventListener {
                 }
             }
         }
+    }
+
+    private fun resetMonitoring() {
+        releaseSensors()
+        analyzer = null
+        baselineFinished = false
+        peak = 0.0
+        epochLog.clear()
+        hrSum = 0.0
+        hrCount = 0
     }
 
     override fun onSensorChanged(event: SensorEvent) {
@@ -211,13 +242,13 @@ class SleepMonitorService : Service(), SensorEventListener {
                 baseline = a?.baseline ?: 0.0,
                 threshold = a?.threshold?.takeIf { it != Double.MAX_VALUE } ?: 0.0,
                 peak = peak,
-                windowMinutes = settings.windowMinutes,
+                windowMinutes = minutes(),
                 epochs = epochLog.toList(),
                 windowEndMs = key
             )
         )
-        journal.log(key, settings.windowMinutes, if (smart) JournalEvent.RANG_SMART else JournalEvent.RANG_END, rangAt)
-        journal.log(key, settings.windowMinutes, JournalEvent.VIBRATION_STARTED, vibratingAt)
+        journal.log(key, minutes(), if (smart) JournalEvent.RANG_SMART else JournalEvent.RANG_END, rangAt)
+        journal.log(key, minutes(), JournalEvent.VIBRATION_STARTED, vibratingAt)
 
         // Запоминаем, что на этот крайний срок уже прозвонили, — чтобы после
         // «Выключить» мониторинг не запустился снова до того же срока.
@@ -289,11 +320,13 @@ class SleepMonitorService : Service(), SensorEventListener {
     }
 
     /** Без звука, вибрации и включения экрана: в это время человек спит. */
-    private fun monitorNotification(): Notification =
+    private fun monitorNotification(plan: Plan?): Notification =
         NotificationCompat.Builder(this, CHANNEL_MONITOR)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle("Tranquilo следит за сном")
-            .setContentText("Разбудит между ${fmt(settings.windowStart)} и ${fmt(settings.windowEnd)}")
+            .setContentText(
+                plan?.let { "Разбудит между ${clock(it.windowStartMs)} и ${clock(it.deadlineMs)}" } ?: "Tranquilo"
+            )
             .setOngoing(true)
             .setSilent(true)
             .setOnlyAlertOnce(true)
@@ -349,13 +382,9 @@ class SleepMonitorService : Service(), SensorEventListener {
         )
     }
 
-    private fun fmt(t: LocalTime) = "%02d:%02d".format(t.hour, t.minute)
-
-    private fun nextOccurrence(time: LocalTime): Long {
-        val now = ZonedDateTime.now()
-        var target = now.withHour(time.hour).withMinute(time.minute).withSecond(0).withNano(0)
-        if (!target.isAfter(now)) target = target.plusDays(1)
-        return target.toInstant().toEpochMilli()
+    private fun clock(ms: Long): String {
+        val t = Instant.ofEpochMilli(ms).atZone(ZoneId.systemDefault()).toLocalTime()
+        return "%02d:%02d".format(t.hour, t.minute)
     }
 
     companion object {
@@ -370,6 +399,8 @@ class SleepMonitorService : Service(), SensorEventListener {
         private const val NOTIF_MONITOR_ID = 1
         /** Дольше часа звонок часы бодрствующими не держит — бережём батарею. */
         private const val RING_MAX_MS = 60 * 60_000L
+        /** Насколько раньше срока включения датчика сервису можно стартовать. */
+        private const val EARLY_START_MS = 60_000L
 
         private const val EXTRA_SOURCE = "source"
         private const val SOURCE_NOTIFICATION = "notification"

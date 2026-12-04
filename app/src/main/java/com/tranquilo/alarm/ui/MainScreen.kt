@@ -6,8 +6,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -27,10 +31,12 @@ import androidx.wear.compose.material.TimeText
 import androidx.wear.compose.material.Vignette
 import androidx.wear.compose.material.VignettePosition
 import com.tranquilo.alarm.BuildConfig
+import com.tranquilo.alarm.alarm.Plan
 import com.tranquilo.alarm.data.AlarmSettings
 import com.tranquilo.alarm.data.BedtimeResult
 import com.tranquilo.alarm.data.Morning
 import com.tranquilo.alarm.data.NightReport
+import com.tranquilo.alarm.data.SleepNorm
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -38,6 +44,7 @@ import java.time.LocalTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlinx.coroutines.delay
 import kotlin.math.max
 import kotlin.math.sqrt
 
@@ -53,7 +60,19 @@ fun MainScreen(
     val report by viewModel.report.collectAsState()
     val bedtime by viewModel.bedtime.collectAsState()
     val mornings by viewModel.mornings.collectAsState()
+    val plan by viewModel.plan.collectAsState()
     val listState = rememberScalingLazyListState()
+
+    // Текущее время, обновляется в начале каждой минуты: для «До будильника» и «Если лечь сейчас».
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            val now = System.currentTimeMillis()
+            nowMs = now
+            delay(MINUTE_MS - now % MINUTE_MS)
+        }
+    }
+    val latencyMin = bedtime.typicalMin ?: SleepNorm.DEFAULT_LATENCY_MIN
 
     Scaffold(
         timeText = { TimeText() },
@@ -72,9 +91,13 @@ fun MainScreen(
                 )
             }
 
-            item { StatusLine(settings) }
+            item { StatusLine(plan, nowMs) }
 
             item { BedtimeChip(bedtime, onClick = { viewModel.toggleBedtime() }) }
+
+            item {
+                SleepNormChip(plan, latencyMin, nowMs, onClick = { viewModel.toggleSleepNorm(nowMs) })
+            }
 
             item {
                 OptionChip(
@@ -226,21 +249,90 @@ private fun timeOf(ms: Long): LocalTime =
     Instant.ofEpochMilli(ms).atZone(ZoneId.systemDefault()).toLocalTime()
 
 @Composable
-private fun StatusLine(settings: AlarmSettings) {
-    val text = if (settings.enabled) {
-        "Разбудит между ${fmt(settings.windowStart)} и ${fmt(settings.windowEnd)}. " +
-            "Датчик включится в ${fmt(settings.monitorStart)}."
-    } else {
-        "Включите будильник, чтобы Tranquilo следил за движениями под утро."
+private fun StatusLine(plan: Plan?, nowMs: Long) {
+    if (plan == null) {
+        Text(
+            text = "Включите будильник, чтобы Tranquilo следил за движениями под утро.",
+            style = MaterialTheme.typography.caption2,
+            color = MaterialTheme.colors.onSurface,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+        )
+        return
     }
-    Text(
-        text = text,
-        style = MaterialTheme.typography.caption2,
-        color = MaterialTheme.colors.onSurface,
-        textAlign = TextAlign.Center,
+
+    val text = buildString {
+        if (plan.oneOff) append("По норме сна. ")
+        append("Разбудит между ${clockAt(plan.windowStartMs)} и ${clockAt(plan.deadlineMs)}.")
+        if (plan.monitorStartMs > nowMs) append(" Датчик включится в ${clockAt(plan.monitorStartMs)}.")
+    }
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.caption2,
+            color = MaterialTheme.colors.onSurface,
+            textAlign = TextAlign.Center
+        )
+        Text(
+            text = "До будильника ${duration(plan.deadlineMs - nowMs)}",
+            style = MaterialTheme.typography.caption1,
+            color = MaterialTheme.colors.primary,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.padding(top = 2.dp)
+        )
+    }
+}
+
+/**
+ * «По норме сна»: разовый будильник на ближайшее утро — сейчас + засыпание + 7,5–8 часов.
+ * Нажал — заведён, нажал ещё раз — отменён. Подсвечен, пока заведён.
+ */
+@Composable
+private fun SleepNormChip(plan: Plan?, latencyMin: Int, nowMs: Long, onClick: () -> Unit) {
+    if (plan?.oneOff == true) {
+        InfoButton(
+            label = "По норме сна",
+            lines = listOf(
+                "Разбудит ${clockAt(plan.windowStartMs)}–${clockAt(plan.deadlineMs)}",
+                "Нажми, чтобы отменить"
+            ),
+            highlighted = true,
+            onClick = onClick
+        )
+        return
+    }
+
+    val deadline = SleepNorm.deadline(nowMs, latencyMin)
+    val start = deadline - SleepNorm.WINDOW_MINUTES * MINUTE_MS
+    InfoButton(
+        label = "По норме сна",
+        lines = listOf(
+            "Если лечь сейчас: ${clockAt(start)}–${clockAt(deadline)}",
+            "Сон 7,5–8 ч + засыпание $latencyMin мин"
+        ),
+        highlighted = false,
+        onClick = onClick
     )
 }
+
+/** «8 ч 47 мин», «45 мин», «8 ч». */
+private fun duration(ms: Long): String {
+    val total = (ms.coerceAtLeast(0) / MINUTE_MS).toInt()
+    val h = total / 60
+    val m = total % 60
+    return when {
+        h == 0 -> "$m мин"
+        m == 0 -> "$h ч"
+        else -> "$h ч $m мин"
+    }
+}
+
+private fun clockAt(ms: Long): String = fmt(timeOf(ms))
+
+private const val MINUTE_MS = 60_000L
 
 /** Вечер: что было от «Лёг спать» до засыпания — движения, пульс и найденный момент. */
 @Composable

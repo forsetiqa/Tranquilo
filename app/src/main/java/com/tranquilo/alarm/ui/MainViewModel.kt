@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Intent
 import androidx.lifecycle.AndroidViewModel
 import com.tranquilo.alarm.alarm.AlarmScheduler
+import com.tranquilo.alarm.alarm.Plan
 import com.tranquilo.alarm.core.SleepOnsetDetector
 import com.tranquilo.alarm.service.BedtimeService
 import com.tranquilo.alarm.service.SleepMonitorService
@@ -13,6 +14,7 @@ import com.tranquilo.alarm.data.Journal
 import com.tranquilo.alarm.data.Morning
 import com.tranquilo.alarm.data.NightReport
 import com.tranquilo.alarm.data.SettingsStore
+import com.tranquilo.alarm.data.SleepNorm
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -35,6 +37,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _mornings = MutableStateFlow(journal.mornings())
     val mornings: StateFlow<List<Morning>> = _mornings.asStateFlow()
 
+    /** Ближайшее утро с будильником: обычное или «По норме сна». null — будильника нет. */
+    private val _plan = MutableStateFlow(AlarmScheduler.nextPlan(app, store.load()))
+    val plan: StateFlow<Plan?> = _plan.asStateFlow()
+
     fun refresh() {
         val settings = store.load()
         // Страховка: при каждом открытии приложения заново ставим будильник.
@@ -43,6 +49,28 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _settings.value = settings
         _report.value = store.loadReport()
         _bedtime.value = loadBedtime()
+        _mornings.value = journal.mornings()
+        _plan.value = AlarmScheduler.nextPlan(getApplication<Application>(), settings)
+    }
+
+    /** Сколько засыпаешь — для «По норме сна»: обычное по «Лёг спать» или 15 минут. */
+    fun latencyForSleepNorm(): Int = _bedtime.value.typicalMin ?: SleepNorm.DEFAULT_LATENCY_MIN
+
+    /**
+     * «По норме сна»: первое нажатие заводит разовый будильник на ближайшее утро, повторное — отменяет.
+     * Работает и при выключенном «Будильнике».
+     */
+    fun toggleSleepNorm(nowMs: Long = System.currentTimeMillis()) {
+        val app = getApplication<Application>()
+        if (_plan.value?.oneOff == true) {
+            store.cancelOneOff()
+        } else {
+            store.saveOneOff(SleepNorm.deadline(nowMs, latencyForSleepNorm()))
+        }
+        // Датчик мог уже следить за прежним утром — останавливаем, планировщик запустит заново.
+        app.stopService(Intent(app, SleepMonitorService::class.java))
+        AlarmScheduler.schedule(app, _settings.value)
+        _plan.value = AlarmScheduler.nextPlan(app, _settings.value)
         _mornings.value = journal.mornings()
     }
 
@@ -64,20 +92,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         // Сервис мог быть убит системой и не успеть снять отметку — считаем её устаревшей.
         val alive = since > 0 &&
             System.currentTimeMillis() - since < SleepOnsetDetector.MAX_SEARCH_MS + 10 * 60_000L
-        val history = store.latencyHistory()
-        // Медиана, а не среднее: одна бессонная ночь не перекосит «обычное» время.
-        val typical = history.takeIf { it.size >= MIN_NIGHTS_FOR_TYPICAL }
-            ?.sorted()?.let { it[it.size / 2] }
         return BedtimeUi(
             activeSinceMs = since.takeIf { alive },
             last = store.lastBedtime(),
-            typicalMin = typical,
-            nights = history.size
+            typicalMin = store.typicalLatencyMin(),
+            nights = store.latencyHistory().size
         )
-    }
-
-    private companion object {
-        const val MIN_NIGHTS_FOR_TYPICAL = 3
     }
 
     fun toggleEnabled() = update { it.copy(enabled = !it.enabled) }
@@ -104,8 +124,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         store.save(updated)
         val app = getApplication<Application>()
         AlarmScheduler.schedule(app, updated)
-        // Выключили будильник, пока датчик уже работает, — останавливаем и его.
-        if (!updated.enabled) {
+        val next = AlarmScheduler.nextPlan(app, updated)
+        _plan.value = next
+        // Будильника больше нет, а датчик уже работает, — останавливаем и его.
+        // Разовый «По норме сна» при этом остаётся: он не зависит от обычного будильника.
+        if (next == null) {
             app.stopService(Intent(app, SleepMonitorService::class.java))
         }
     }

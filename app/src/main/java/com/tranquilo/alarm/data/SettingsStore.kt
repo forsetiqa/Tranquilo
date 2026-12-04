@@ -76,6 +76,26 @@ class SettingsStore(context: Context) {
 
     fun loadHandledDeadline(): Long = prefs.getLong(KEY_HANDLED_DEADLINE, 0L)
 
+    // --- «По норме сна»: разовый будильник на ближайшее утро --------------------
+
+    /** Крайний срок разового будильника; 0 — его нет. */
+    fun loadOneOff(): Long = prefs.getLong(KEY_ONE_OFF, 0L)
+
+    fun saveOneOff(deadlineMs: Long) {
+        prefs.edit().putLong(KEY_ONE_OFF, deadlineMs).apply()
+    }
+
+    fun cancelOneOff() {
+        prefs.edit().putLong(KEY_ONE_OFF, 0L).apply()
+    }
+
+    /** Разовое утро прошло: убираем его и запоминаем, чтобы обычный будильник не прозвонил в то же утро. */
+    fun finishOneOff(deadlineMs: Long) {
+        prefs.edit().putLong(KEY_ONE_OFF, 0L).putLong(KEY_ONE_OFF_DONE, deadlineMs).apply()
+    }
+
+    fun loadFinishedOneOff(): Long = prefs.getLong(KEY_ONE_OFF_DONE, 0L)
+
     // --- «Лёг спать» -------------------------------------------------------
 
     fun startBedtime(nowMs: Long) {
@@ -129,6 +149,13 @@ class SettingsStore(context: Context) {
         }
 
     /** Время засыпания за последние ночи, в минутах. Пригодится для «По норме сна». */
+    /**
+     * Сколько обычно засыпаешь: медиана последних ночей «Лёг спать».
+     * null — пока меньше 3 ночей. Медиана, а не среднее: одна бессонная ночь не перекосит.
+     */
+    fun typicalLatencyMin(): Int? =
+        latencyHistory().takeIf { it.size >= MIN_NIGHTS_FOR_TYPICAL }?.sorted()?.let { it[it.size / 2] }
+
     fun latencyHistory(): List<Int> =
         prefs.getString(KEY_BED_HISTORY, null).orEmpty()
             .split(",").mapNotNull { it.toIntOrNull() }
@@ -159,5 +186,9 @@ class SettingsStore(context: Context) {
         const val KEY_R_DEADLINE = "report_deadline"
 
         const val KEY_HANDLED_DEADLINE = "handled_deadline"
+        const val KEY_ONE_OFF = "one_off_deadline"
+        const val KEY_ONE_OFF_DONE = "one_off_done"
+
+        const val MIN_NIGHTS_FOR_TYPICAL = 3
     }
 }
